@@ -1,3 +1,4 @@
+import os
 import torch
 import triton
 from lightllm.common.basemodel import TransformerLayerInferTpl
@@ -706,7 +707,25 @@ class DeepseekV4TransformerLayerInfer(TransformerLayerInferTpl):
     def _select_experts(self, x, infer_state: DeepseekV4InferStateInfo, layer_weight: DeepseekV4TransformerLayerWeight):
         num_tokens = x.shape[0]
         logits = self.alloc_tensor((num_tokens, layer_weight.n_routed_experts), dtype=torch.float32, device=x.device)
-        layer_weight.gate_weight_.mm(x, out=logits)
+        _used_cudnn_router = False
+        if (
+            os.getenv("LIGHTLLM_CUDNN_ROUTER", "0").strip() == "1"
+            and x.dtype == torch.bfloat16
+            and not infer_state.is_prefill
+        ):
+            w_nk = getattr(layer_weight.gate_weight_, "_cudnn_w_nk", None)
+            if w_nk is None and not torch.cuda.is_current_stream_capturing():
+                _gw = getattr(getattr(layer_weight.gate_weight_, "mm_param", None), "weight", None)
+                if _gw is not None and _gw.dtype == torch.bfloat16 and _gw.ndim == 2:
+                    w_nk = (_gw.t() if _gw.shape[0] == x.shape[1] else _gw).contiguous()
+                    layer_weight.gate_weight_._cudnn_w_nk = w_nk
+            if w_nk is not None and w_nk.shape == (layer_weight.n_routed_experts, x.shape[1]):
+                import flashinfer
+
+                flashinfer.mm_bf16(x, w_nk.t(), out=logits, out_dtype=torch.float32, backend="cudnn")
+                _used_cudnn_router = True
+        if not _used_cudnn_router:
+            layer_weight.gate_weight_.mm(x, out=logits)
         correction_bias = None
         bias_vl = None
         input_ids = None
