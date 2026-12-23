@@ -1,3 +1,4 @@
+import os
 """V4.1 KV pair compression, packed KV cache writes, and sparse indexer selection."""
 
 import torch
@@ -342,19 +343,40 @@ def select_indexer_topk_slots(
 
 
 @triton.jit
-def _candidate_scores(LOGITS, LENGTHS, OUT, TOPK_LENGTHS, STRIDE, WIDTH, TOPK: tl.constexpr, BLOCK: tl.constexpr):
-    row, tile = tl.program_id(0), tl.program_id(1)
+def _candidate_scores(
+    LOGITS,
+    LENGTHS,
+    OUT,
+    TOPK_LENGTHS,
+    STRIDE,
+    WIDTH,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    TILES: tl.constexpr,
+):
+    row = tl.program_id(0)
+    tile_grp = tl.program_id(1)
     length = tl.load(LENGTHS + row)
     block_length = tl.cdiv(length, 8)
     needs_topk = block_length > TOPK
-    tl.store(TOPK_LENGTHS + row, tl.where(needs_topk, block_length, 0), tile == 0)
-    if needs_topk & (tile * BLOCK < block_length):
-        block = tile * BLOCK + tl.arange(0, BLOCK)
-        col = block[:, None] * 8 + tl.arange(0, 8)[None, :]
-        value = tl.load(LOGITS + row * STRIDE + col, col < length, -float("inf"))
-        score = tl.max(value, 1)
-        score = tl.where(block == block_length - 1, float("inf"), score)
-        tl.store(OUT + row * WIDTH + block, score, (block < WIDTH) & (block < block_length))
+    if tile_grp == 0:
+        tl.store(TOPK_LENGTHS + row, tl.where(needs_topk, block_length, 0))
+    if not needs_topk:
+        return
+    base_tile = tile_grp * TILES
+    if base_tile * BLOCK >= block_length:
+        return
+    sub = tl.arange(0, 8)[None, :]
+    blk_ar = tl.arange(0, BLOCK)
+    for t in range(TILES):
+        tile = base_tile + t
+        if tile * BLOCK < block_length:
+            block = tile * BLOCK + blk_ar
+            col = block[:, None] * 8 + sub
+            value = tl.load(LOGITS + row * STRIDE + col, col < length, -float("inf"))
+            score = tl.max(value, 1)
+            score = tl.where(block == block_length - 1, float("inf"), score)
+            tl.store(OUT + row * WIDTH + block, score, (block < WIDTH) & (block < block_length))
 
 
 @triton.jit
@@ -395,48 +417,78 @@ def _candidate_indexer_logits(
     HEADS: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    TILES_PER_CTA: tl.constexpr,
 ):
-    row, tile = tl.program_id(0), tl.program_id(1)
-    col = tile * BLOCK_N + tl.arange(0, BLOCK_N)
-    # The producer sorts valid blocks and pads their tail with -1. Test one
-    # scalar before materializing the dot's vector inputs and live ranges.
-    first = tl.load(CANDIDATES + row * CANDIDATE_ROW + tile * (BLOCK_N // 8), tile * (BLOCK_N // 8) < CANDIDATE_ROW, -1)
+    row = tl.program_id(0)
+    tile_group = tl.program_id(1)
     length = tl.load(LENGTHS + row)
-    if (first >= 0) & (first * 8 < length):
-        block = tl.load(CANDIDATES + row * CANDIDATE_ROW + col // 8, col < CANDIDATE_ROW * 8, -1)
-        position = block * 8 + col % 8
-        valid = (block >= 0) & (position < length)
-        page_row = tl.load(PAGE_ROWS + row) if PAGE_ROWS is not None else row
-        page = tl.load(PAGES + page_row * PAGE_ROW + position // 64, valid, 0).to(tl.int64)
-        base = CACHE + page * CACHE_PAGE
-        d = tl.arange(0, 128)
-        h = tl.arange(0, BLOCK_H)
-        q = tl.load(Q + row * Q_ROW + h[:, None] * Q_HEAD + d[None, :], h[:, None] < HEADS, 0.0)
-        k = tl.load(
-            (base[None, :] + (position % 64)[None, :] * 128 + d[:, None]).to(tl.pointer_type(tl.float8e4nv)),
-            valid[None, :],
-            0.0,
-        )
-        scale = tl.load(
-            (base + 64 * 128 + position % 64 * 4).to(tl.pointer_type(tl.float32)),
-            valid,
-            0,
-        )
-        weights = tl.load(WEIGHTS + row * WEIGHT_ROW + h, h < HEADS, 0)
-        scores = tl.sum(tl.maximum(tl.dot(q, k), 0.0) * weights[:, None], axis=0) * scale
-        tl.store(
-            LOGITS + row * CANDIDATE_ROW * 8 + col, tl.where(valid, scores, -float("inf")), col < CANDIDATE_ROW * 8
-        )
-    else:
-        tl.store(LOGITS + row * CANDIDATE_ROW * 8 + col, -float("inf"), col < CANDIDATE_ROW * 8)
+    page_row = tl.load(PAGE_ROWS + row) if PAGE_ROWS is not None else row
+    first_tile = tile_group * TILES_PER_CTA
+    cand_base = CANDIDATES + row * CANDIDATE_ROW
+    logit_base = LOGITS + row * CANDIDATE_ROW * 8
+    # The producer sorts valid blocks and pads their tail with -1. Exit early
+    # for fully-invalid tile groups before loading Q or K.
+    first0 = tl.load(cand_base + first_tile * (BLOCK_N // 8), first_tile * (BLOCK_N // 8) < CANDIDATE_ROW, -1)
+    if (first0 < 0) | (first0 * 8 >= length):
+        for step in range(TILES_PER_CTA):
+            tile = first_tile + step
+            if tile * BLOCK_N < CANDIDATE_ROW * 8:
+                col = tile * BLOCK_N + tl.arange(0, BLOCK_N)
+                tl.store(logit_base + col, -float("inf"), col < CANDIDATE_ROW * 8)
+        return
+
+    d = tl.arange(0, 128)
+    h = tl.arange(0, BLOCK_H)
+    q = tl.load(Q + row * Q_ROW + h[:, None] * Q_HEAD + d[None, :], h[:, None] < HEADS, 0.0)
+    q_t = tl.trans(q)
+    weights = tl.load(WEIGHTS + row * WEIGHT_ROW + h, h < HEADS, 0.0)
+    page_base = PAGES + page_row * PAGE_ROW
+
+    for step in range(TILES_PER_CTA):
+        tile = first_tile + step
+        if tile * BLOCK_N < CANDIDATE_ROW * 8:
+            col = tile * BLOCK_N + tl.arange(0, BLOCK_N)
+            first = tl.load(cand_base + tile * (BLOCK_N // 8), tile * (BLOCK_N // 8) < CANDIDATE_ROW, -1)
+            if (first >= 0) & (first * 8 < length):
+                # Load 1 block id and 1 page id per 8-key block (8 divides 64,
+                # so all 8 keys in a block share the exact same 64-key page).
+                blk_offs = tile * (BLOCK_N // 8) + tl.arange(0, BLOCK_N // 8)
+                blk_ids = tl.load(cand_base + blk_offs, blk_offs < CANDIDATE_ROW, -1)
+                block = tl.reshape(tl.broadcast_to(blk_ids[:, None], (BLOCK_N // 8, 8)), (BLOCK_N,))
+                sub = tl.reshape(tl.broadcast_to(tl.arange(0, 8)[None, :], (BLOCK_N // 8, 8)), (BLOCK_N,))
+                position = block * 8 + sub
+                valid = (block >= 0) & (position < length)
+                blk_valid = (blk_ids >= 0) & (blk_ids * 8 < length)
+                blk_pages = tl.load(page_base + (blk_ids >> 3), blk_valid, 0).to(tl.int64)
+                page = tl.reshape(tl.broadcast_to(blk_pages[:, None], (BLOCK_N // 8, 8)), (BLOCK_N,))
+                base = CACHE + page * CACHE_PAGE
+                pos_mod = position & 63
+                # Coalesced [BLOCK_N, 128] FP8 key load along contiguous d=0..127.
+                k = tl.load(
+                    (base[:, None] + pos_mod[:, None] * 128 + d[None, :]).to(tl.pointer_type(tl.float8e4nv)),
+                    valid[:, None],
+                    0.0,
+                )
+                scale = tl.load(
+                    (base + 64 * 128 + pos_mod * 4).to(tl.pointer_type(tl.float32)),
+                    valid,
+                    0.0,
+                )
+                scores = tl.sum(tl.maximum(tl.dot(k, q_t), 0.0) * weights[None, :], axis=1) * scale
+                tl.store(logit_base + col, tl.where(valid, scores, -float("inf")), col < CANDIDATE_ROW * 8)
+            else:
+                tl.store(logit_base + col, -float("inf"), col < CANDIDATE_ROW * 8)
 
 
 def candidate_indexer_logits(query, cache, weights, pages, candidates, lengths, *, page_rows=None):
     """Score the producer's sorted, -1-padded eight-key blocks in FP8 slabs."""
     assert query.shape[-1] == 128
-    block_n = 256 if query.shape[0] >= 32 else 64
-    logits = torch.empty((query.shape[0], candidates.shape[1] * 8), dtype=torch.float32, device=query.device)
-    _candidate_indexer_logits[(query.shape[0], triton.cdiv(logits.shape[1], block_n))](
+    num_rows = query.shape[0]
+    block_n = 128 if num_rows > 32 else 64
+    tiles_per_cta = 8
+    logits = torch.empty((num_rows, candidates.shape[1] * 8), dtype=torch.float32, device=query.device)
+    grid = (num_rows, triton.cdiv(logits.shape[1], block_n * tiles_per_cta))
+    _candidate_indexer_logits[grid](
         query,
         cache,
         weights,
@@ -454,6 +506,7 @@ def candidate_indexer_logits(query, cache, weights, pages, candidates, lengths, 
         query.shape[1],
         max(16, triton.next_power_of_2(query.shape[1])),
         block_n,
+        tiles_per_cta,
         num_warps=4,
     )
     return logits
@@ -508,6 +561,114 @@ def _paged_topk_transform(
     tl.store(LENGTHS + row, count)
 
 
+_FI_TOPK_ROW_STATES = {}
+_FI_TOPK_ZERO_OFFSETS = {}
+_FI_TOPK_OV_BUFS = {}
+_FI_TOPK_MOD = None
+
+
+def _run_flashinfer_decode_topk(logits, lengths, out_indices, topk: int) -> bool:
+    global _FI_TOPK_MOD
+    if (
+        logits.dtype != torch.float32
+        or logits.shape[1] < 2048
+        or logits.stride(1) != 1
+        or out_indices.dtype != torch.int32
+        or not out_indices.is_contiguous()
+    ):
+        return False
+    if os.getenv("LIGHTLLM_DISABLE_FI_DECODE_TOPK", "0") == "1":
+        return False
+    if _FI_TOPK_MOD is False:
+        return False
+    if _FI_TOPK_MOD is None:
+        try:
+            from flashinfer.topk import get_topk_module
+
+            _FI_TOPK_MOD = get_topk_module()
+        except Exception:
+            _FI_TOPK_MOD = False
+            return False
+    dev = logits.device
+    num_rows, cols = logits.shape
+    if num_rows == 0:
+        return True
+    capturing = torch.cuda.is_current_stream_capturing()
+    z = _FI_TOPK_ZERO_OFFSETS.get(dev)
+    if z is None or z.shape[0] < num_rows:
+        z_new = torch.zeros(max(num_rows, 4096), dtype=torch.int32, device=dev)
+        if not capturing:
+            _FI_TOPK_ZERO_OFFSETS[dev] = z_new
+        z = z_new
+    lens_i32 = (
+        lengths
+        if (lengths.dtype == torch.int32 and lengths.is_contiguous())
+        else lengths.to(dtype=torch.int32).contiguous()
+    )
+    # DeepGEMM fp8_paged_mqa_logits pads row stride (e.g. capacity=1048607 -> stride=1048640)
+    # and returns a sliced view with is_contiguous()==False. Expose full padded width as a
+    # zero-copy contiguous view whenever backing storage covers it; lens_i32 bounds every row
+    # to <= logits.shape[1] so padding columns are never read.
+    if not logits.is_contiguous() and logits.stride(1) == 1 and logits.stride(0) >= cols:
+        needed_elems = logits.storage_offset() + num_rows * logits.stride(0)
+        avail_elems = logits.untyped_storage().nbytes() // logits.element_size()
+        if needed_elems <= avail_elems:
+            logits = torch.as_strided(logits, (num_rows, logits.stride(0)), (logits.stride(0), 1))
+    if logits.is_contiguous() and hasattr(_FI_TOPK_MOD, "radix_topk_ragged_transform"):
+        rs = _FI_TOPK_ROW_STATES.get(dev)
+        if rs is None:
+            rs_new = torch.zeros(1024 * 1024, dtype=torch.uint8, device=dev)
+            if not capturing:
+                _FI_TOPK_ROW_STATES[dev] = rs_new
+            rs = rs_new
+        _FI_TOPK_MOD.radix_topk_ragged_transform(
+            logits,
+            out_indices,
+            z[:num_rows],
+            lens_i32,
+            rs,
+            topk,
+            False,
+            0,
+            False,
+        )
+        return True
+    if not hasattr(_FI_TOPK_MOD, "fast_topk_clusters_exact_ragged_transform"):
+        return False
+    # Non-contiguous stride fallback: SM100+ cluster topK when overflow buffer fits <= 256 MB.
+    from flashinfer.topk import get_fast_topk_clusters, get_num_cached_for_topk
+
+    nc = get_fast_topk_clusters(num_rows)
+    ov_cols = 4 * (cols // nc) * nc
+    ov_elems = num_rows * ov_cols
+    if ov_cols <= 0 or ov_elems > 134217728:
+        return False
+    ov_flat = _FI_TOPK_OV_BUFS.get(dev)
+    if ov_flat is None or ov_flat.numel() < ov_elems:
+        if capturing:
+            ov = torch.empty((num_rows, ov_cols), dtype=torch.int32, device=dev)
+        else:
+            ov_flat = torch.empty(max(ov_elems, 134217728), dtype=torch.int32, device=dev)
+            _FI_TOPK_OV_BUFS[dev] = ov_flat
+            ov = ov_flat[:ov_elems].view(num_rows, ov_cols)
+    else:
+        ov = ov_flat[:ov_elems].view(num_rows, ov_cols)
+    num_cached = get_num_cached_for_topk(dev, topk)
+    _FI_TOPK_MOD.fast_topk_clusters_exact_ragged_transform(
+        logits,
+        out_indices,
+        lens_i32,
+        z[:num_rows],
+        None,
+        ov,
+        topk,
+        num_cached,
+        nc,
+        True,
+    )
+    return True
+
+
 def select_indexer_candidates(logits, lengths, indices):
     from lightllm.utils.vllm_utils import top_k_per_row_decode
 
@@ -516,7 +677,9 @@ def select_indexer_candidates(logits, lengths, indices):
     # Rows that fit are written directly by _sort_candidates. Report zero valid
     # scores to the top-k operator for those rows.
     topk_lengths = torch.empty_like(lengths)
-    _candidate_scores[(logits.shape[0], triton.cdiv(scores.shape[1], 128))](
+    cs_block = 512
+    cs_tiles = 8 if scores.shape[1] >= 4096 else 1
+    _candidate_scores[(logits.shape[0], triton.cdiv(scores.shape[1], cs_block * cs_tiles))](
         logits,
         lengths,
         scores,
@@ -524,18 +687,21 @@ def select_indexer_candidates(logits, lengths, indices):
         logits.stride(0),
         scores.shape[1],
         topk,
-        128,
+        cs_block,
+        cs_tiles,
+        num_warps=8,
     )
-    top_k_per_row_decode(
-        scores,
-        1,
-        topk_lengths,
-        indices,
-        scores.shape[0],
-        scores.stride(0),
-        1,
-        topk,
-    )
+    if not _run_flashinfer_decode_topk(scores, topk_lengths, indices, topk):
+        top_k_per_row_decode(
+            scores,
+            1,
+            topk_lengths,
+            indices,
+            scores.shape[0],
+            scores.stride(0),
+            1,
+            topk,
+        )
     _sort_candidates[(logits.shape[0],)](
         indices,
         lengths,
@@ -549,16 +715,18 @@ def select_paged_topk(logits, lengths, pages, slots, selected_lengths, candidate
 
     raw = torch.empty_like(slots)
     topk = slots.shape[1]
-    top_k_per_row_decode(
-        logits,
-        1,
-        lengths if candidate_blocks is None else lengths.clamp_max(logits.shape[1]),
-        raw,
-        logits.shape[0],
-        logits.stride(0),
-        1,
-        topk,
-    )
+    eff_lengths = lengths if candidate_blocks is None else lengths.clamp_max(logits.shape[1])
+    if not _run_flashinfer_decode_topk(logits, eff_lengths, raw, topk):
+        top_k_per_row_decode(
+            logits,
+            1,
+            eff_lengths,
+            raw,
+            logits.shape[0],
+            logits.stride(0),
+            1,
+            topk,
+        )
     _paged_topk_transform[(logits.shape[0],)](
         logits,
         raw,
